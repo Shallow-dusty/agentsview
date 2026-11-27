@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -230,6 +231,57 @@ func TestOpenCodeV2Projection(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, msgs, 1)
 	assert.Equal(t, "Check the query", msgs[0].Content)
+}
+
+func TestOpenCodeV2MessageUnicode(t *testing.T) {
+	for _, tc := range []struct {
+		name, quoted, want string
+		broken             string
+	}{
+		{name: "lone high surrogate", quoted: `"\ud835\n\nTi"`, want: "\uFFFD\n\nTi"},
+		{name: "lone low surrogate", quoted: `"\udc00abc"`, want: "\uFFFDabc"},
+		{name: "valid pair", quoted: `"\ud83d\ude00"`, want: "\U0001F600"},
+		{name: "valid pair next to lone surrogate", quoted: `"\ud835\ud83d\ude00"`, want: "\uFFFD\U0001F600"},
+		{name: "invalid UTF-8 byte", quoted: "\"a\xffb\"", want: "a\uFFFDb"},
+		{name: "literal escape", quoted: `"\\ud835"`, want: `\ud835`},
+		{name: "truncated JSON", broken: `{"text": "`},
+		{name: "invalid token after surrogate", broken: `{"text":"\ud835","content":]}`},
+		{name: "duplicate name after surrogate", broken: `{"text":"\ud835","text":"duplicate"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path, seed, writer := newTestDB(t)
+			seed.AddProject("project-a", "/workspace/project-a")
+			seed.AddSession("ses_unicode", "project-a", "", "", 1700000000000, 1700000001000)
+			_, err := writer.ExecContext(t.Context(), openCodeV2TestSchema)
+			require.NoError(t, err)
+			data := tc.broken
+			if data == "" {
+				data = fmt.Sprintf(`{"content":[{"type":"tool","id":"call_a","name":"custom","state":{
+					"status":"completed","input":{"query":%s},"content":[{"type":"text","text":%s}]
+				}}]}`, tc.quoted, tc.quoted)
+			}
+			_, err = writer.ExecContext(t.Context(), `INSERT INTO session_message VALUES ('msg_unicode', 'ses_unicode', 'assistant', 1, 1700000000000, 1700000001000, ?)`, data)
+			require.NoError(t, err)
+
+			_, msgs, err := parseOpenCodeDBSession(path, "ses_unicode", "host-a")
+			if tc.broken != "" {
+				require.ErrorContains(t, err, "decoding opencode v2 message msg_unicode")
+				assert.Empty(t, msgs)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, msgs, 1)
+			require.Len(t, msgs[0].ToolCalls, 1)
+			call := msgs[0].ToolCalls[0]
+			require.Len(t, call.ResultEvents, 1)
+			assert.Equal(t, tc.want, call.ResultEvents[0].Content)
+			assert.True(t, utf8.ValidString(call.ResultEvents[0].Content))
+			assert.True(t, utf8.ValidString(call.InputJSON))
+			var input map[string]string
+			require.NoError(t, json.Unmarshal([]byte(call.InputJSON), &input))
+			assert.Equal(t, tc.want, input["query"])
+		})
+	}
 }
 
 func TestOpenCodeV2MixedDatabase(t *testing.T) {

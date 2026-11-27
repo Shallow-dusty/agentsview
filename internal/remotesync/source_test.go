@@ -3,6 +3,7 @@ package remotesync
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"fmt"
 	"io"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/assert"
@@ -113,6 +115,93 @@ func TestRemoteSyncImportsThroughNonHTTPSource(t *testing.T) {
 			assert.Equal(t, 1, stats.SessionsSynced)
 		})
 	}
+}
+
+func TestRemoteSyncOpenCodeV2PersistsSkipCache(t *testing.T) {
+	remoteDir := t.TempDir()
+	sourcePath := filepath.Join(remoteDir, "opencode.db")
+	writer, err := sql.Open("sqlite3", sourcePath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = writer.Close() })
+	_, err = writer.ExecContext(t.Context(), `
+		CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT, time_updated INTEGER);
+		CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT,
+		 title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER);
+		CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT,
+		 seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT);
+		INSERT INTO project VALUES ('project-a', '/workspace/project-a', 1700000000000);
+		INSERT INTO session_v2 VALUES ('ses_unicode', 'project-a', NULL, 'Inspect output',
+		 '/workspace/project-a', 1700000000000, 1700000001000);
+		INSERT INTO session_message VALUES
+		 ('msg_user', 'ses_unicode', 'user', 1, 1700000000000, 1700000000000, '{"text":"Inspect output"}'),
+		 ('msg_tool', 'ses_unicode', 'assistant', 2, 1700000001000, 1700000001000,
+		  '{"content":[{"type":"tool","id":"call_a","name":"custom","state":{
+		    "status":"completed","content":[{"type":"text","text":"\ud835\n\nTi"}]
+		  }}]}');`)
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+
+	// SQLite container sessions use their provider's freshness checks rather
+	// than the generic skip cache. Include a rowless Claude source to observe
+	// the host cache without a stored session that could also explain a skip.
+	claudeDir := filepath.Join(t.TempDir(), "projects")
+	skipPath := filepath.Join(claudeDir, "project-a", "usage.jsonl")
+	require.NoError(t, os.MkdirAll(filepath.Dir(skipPath), 0o755))
+	require.NoError(t, os.WriteFile(skipPath, []byte(testjsonl.ClaudeUserJSON(
+		"<command-name>/usage</command-name>\n<command-message>usage</command-message>\n<command-args></command-args>",
+		"2024-01-01T00:00:00Z",
+	)), 0o644))
+
+	archivePath := filepath.Join(t.TempDir(), "archive.db")
+	database, err := db.Open(t.Context(), archivePath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = database.Close() })
+	remote := RemoteSync{
+		Host: "devbox", DataDir: t.TempDir(), DB: database,
+		Source: dirSource{targets: TargetSet{Dirs: map[parser.AgentType][]string{
+			parser.AgentOpenCode: {filepath.ToSlash(remoteDir)},
+			parser.AgentClaude:   {filepath.ToSlash(claudeDir)},
+		}}},
+	}
+	first, err := remote.Run(t.Context())
+	require.NoError(t, err)
+	assert.Zero(t, first.Failed)
+	assert.Equal(t, 1, first.SessionsSynced)
+	assert.Equal(t, JournalRetired, first.JournalOutcome)
+	messages, err := database.GetMessages(t.Context(), "devbox~opencode:ses_unicode", 0, 10, true)
+	require.NoError(t, err)
+	require.Len(t, messages, 2)
+	require.Len(t, messages[1].ToolCalls, 1)
+	result := messages[1].ToolCalls[0].ResultContent
+	assert.Equal(t, "\uFFFD\n\nTi", result)
+	assert.True(t, utf8.ValidString(result))
+	require.NoError(t, database.Close())
+
+	reopened, err := db.Open(t.Context(), archivePath)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, reopened.Close()) })
+	cache, err := reopened.LoadRemoteSkippedFiles(t.Context(), remote.Host)
+	require.NoError(t, err)
+	require.Len(t, cache, 1)
+	for key := range cache {
+		assert.True(t, strings.HasPrefix(key, filepath.ToSlash(skipPath)+"?agent=claude?source_hash="), key)
+	}
+
+	// Import through a fresh extraction so an unchanged mirror manifest cannot
+	// short-circuit before the engine has had to load the persisted cache.
+	incremental := remote
+	incremental.DataDir, incremental.DB = "", reopened
+	second, err := incremental.Run(t.Context())
+	require.NoError(t, err)
+	assert.Zero(t, second.Failed)
+	assert.Zero(t, second.SessionsSynced)
+	assert.Equal(t, 1, second.Skipped)
+
+	remote.DB = reopened
+	unchanged, err := remote.Run(t.Context())
+	require.NoError(t, err)
+	assert.Zero(t, unchanged.Failed)
+	assert.Zero(t, unchanged.FilesProcessed)
 }
 
 // paddedSource lists the remote's files plus enough made-up new files that

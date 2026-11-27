@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"strings"
 	"unicode/utf8"
@@ -224,6 +225,25 @@ type openCodeV2Content struct {
 	} `json:"state"`
 }
 
+func decodeOpenCodeV2Message(raw string) (openCodeV2Message, error) {
+	value := jsontext.Value(raw)
+	var data openCodeV2Message
+	if err := json.Unmarshal(value, &data); err == nil {
+		return data, nil
+	} else if _, ok := errors.AsType[*jsontext.SyntacticError](err); !ok {
+		return openCodeV2Message{}, err
+	}
+
+	// Normalize invalid Unicode before retrying. A permissive Unmarshal
+	// alone would leave invalid Unicode in raw tool inputs and outputs.
+	if err := value.Format(jsontext.AllowInvalidUTF8(true)); err != nil {
+		return openCodeV2Message{}, err
+	}
+	data = openCodeV2Message{}
+	err := json.Unmarshal(value, &data)
+	return data, err
+}
+
 func loadOpenCodeV2Messages(ctx context.Context, db *sql.DB, sessionID, cwd string, format openCodeProjectionFormat) ([]ParsedMessage, bool, string, error) {
 	order := "seq"
 	if format == openCodeProjectionChronological {
@@ -245,8 +265,8 @@ func loadOpenCodeV2Messages(ctx context.Context, db *sql.DB, sessionID, cwd stri
 		}
 		present = true
 		fmt.Fprintf(hash, "%s\x00%s\x00%d\x00%s\x00", id, kind, created, raw)
-		var data openCodeV2Message
-		if err := json.Unmarshal([]byte(raw), &data); err != nil {
+		data, err := decodeOpenCodeV2Message(raw)
+		if err != nil {
 			return nil, true, "", fmt.Errorf("decoding opencode v2 message %s: %w", id, err)
 		}
 		pm := ParsedMessage{Ordinal: len(parsed), Timestamp: millisToTime(created), SourceUUID: id}

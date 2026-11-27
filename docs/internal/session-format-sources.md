@@ -2586,6 +2586,12 @@ in `session_v2`, metadata and freshness queries aggregate only projections,
 without requiring v1 child tables. Empty beta sessions remain empty. The
 simulator uses this beta schema, including its published indexes.
 
+The beta's [message updater](https://github.com/anomalyco/opencode/blob/d461154a8d2b24c4ad24a89b589069cf08ab168c/packages/core/src/session/message-updater.ts#L366)
+stores tool state inside the assistant projection, including nested text and
+raw tool input JSON. OpenCode v2 projection imports replace lone surrogate
+escapes and invalid UTF-8 inside JSON strings with U+FFFD before archiving the
+affected message, while still rejecting malformed JSON.
+
 **Upgrade and mixed-history audit (2026-09-09):** The beta's
 [v1 migration](https://github.com/anomalyco/opencode/blob/d461154a8d2b24c4ad24a89b589069cf08ab168c/packages/core/src/database/v1-migration.bun.ts)
 copies each session's metadata and projections in one transaction and retains
